@@ -1,0 +1,25 @@
+{
+  "Version": "2012-10-17",
+  "Comment": "Attach to the GPU node instance role OR an EKS IRSA role. Replace ARTIFACT_BUCKET and TRIAGE_BUCKET.",
+  "Statement": [
+    {
+      "Sid": "GetPinnedCollectorScript",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": "arn:aws:s3:::ARTIFACT_BUCKET/gpu-diag/gpu-diag-collect.sh"
+    },
+    {
+      "Sid": "PutTriageArtifacts",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject"],
+      "Resource": "arn:aws:s3:::TRIAGE_BUCKET/triage/*"
+    },
+    {
+      "Sid": "ListTriageBucketScopedToPrefix",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+      "Resource": "arn:aws:s3:::TRIAGE_BUCKET",
+      "Condition": { "StringLike": { "s3:prefix": ["triage/*"] } }
+    }
+  ]
+}

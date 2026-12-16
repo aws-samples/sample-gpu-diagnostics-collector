@@ -1,0 +1,713 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Hardened GPU Diagnostics Collector: KMS-encrypted, versioned, access-logged evidence bucket; self-contained SSM Run Command document; least-privilege node/operator policies; optional VPC-endpoint restriction and size alarm.",
+  "Parameters": {
+    "NodeRoleArn": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Optional GPU node IAM role ARN; if set, granted upload-only via bucket policy."
+    },
+    "RetentionDays": {
+      "Type": "Number",
+      "Default": 30,
+      "Description": "Days before evidence auto-expires."
+    },
+    "S3VpcEndpointId": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Optional S3 gateway VPC endpoint id; if set, node uploads must originate from it."
+    },
+    "MaxBucketSizeBytes": {
+      "Type": "Number",
+      "Default": 53687091200,
+      "Description": "Alarm threshold on bucket size (default 50 GiB) to catch runaway uploads."
+    },
+    "AlarmSnsTopicArn": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Optional SNS topic ARN for the bucket-size alarm."
+    },
+    "EnableObjectLock": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ],
+      "Description": "Set true at first deploy to make stored evidence undeletable for the retention period (S3 Object Lock, set only at bucket creation)."
+    },
+    "ObjectLockDays": {
+      "Type": "Number",
+      "Default": 7,
+      "Description": "Retention period in days when EnableObjectLock is true (GOVERNANCE mode; use COMPLIANCE in code for no override)."
+    }
+  },
+  "Conditions": {
+    "HasNodeRole": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "NodeRoleArn"
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "HasVpce": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "S3VpcEndpointId"
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "HasAlarmTopic": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "AlarmSnsTopicArn"
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "EnableLock": {
+      "Fn::Equals": [
+        {
+          "Ref": "EnableObjectLock"
+        },
+        "true"
+      ]
+    }
+  },
+  "Resources": {
+    "EvidenceKey": {
+      "Type": "AWS::KMS::Key",
+      "Properties": {
+        "Description": "CMK for GPU diagnostics evidence at rest.",
+        "EnableKeyRotation": true,
+        "KeyPolicy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "EnableAccountAdmin",
+              "Effect": "Allow",
+              "Principal": {
+                "AWS": {
+                  "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+                }
+              },
+              "Action": "kms:*",
+              "Resource": "*"
+            },
+            {
+              "Fn::If": [
+                "HasNodeRole",
+                {
+                  "Sid": "AllowNodeRoleEncrypt",
+                  "Effect": "Allow",
+                  "Principal": {
+                    "AWS": {
+                      "Ref": "NodeRoleArn"
+                    }
+                  },
+                  "Action": [
+                    "kms:GenerateDataKey",
+                    "kms:Decrypt"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Ref": "AWS::NoValue"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "EvidenceKeyAlias": {
+      "Type": "AWS::KMS::Alias",
+      "Properties": {
+        "AliasName": {
+          "Fn::Sub": "alias/gpu-diag-evidence-${AWS::StackName}"
+        },
+        "TargetKeyId": {
+          "Ref": "EvidenceKey"
+        }
+      }
+    },
+    "LogBucket": {
+      "Type": "AWS::S3::Bucket",
+      "Properties": {
+        "BucketName": {
+          "Fn::Sub": "gpu-diag-logs-${AWS::AccountId}-${AWS::Region}"
+        },
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "IgnorePublicAcls": true,
+          "BlockPublicPolicy": true,
+          "RestrictPublicBuckets": true
+        },
+        "OwnershipControls": {
+          "Rules": [
+            {
+              "ObjectOwnership": "BucketOwnerEnforced"
+            }
+          ]
+        },
+        "LifecycleConfiguration": {
+          "Rules": [
+            {
+              "Id": "ExpireLogs",
+              "Status": "Enabled",
+              "ExpirationInDays": 90
+            }
+          ]
+        }
+      }
+    },
+    "LogBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Properties": {
+        "Bucket": {
+          "Ref": "LogBucket"
+        },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "DenyInsecureTransport",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                {
+                  "Fn::GetAtt": [
+                    "LogBucket",
+                    "Arn"
+                  ]
+                },
+                {
+                  "Fn::Sub": "${LogBucket.Arn}/*"
+                }
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            },
+            {
+              "Sid": "AllowS3ServerAccessLogging",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "logging.s3.amazonaws.com"
+              },
+              "Action": "s3:PutObject",
+              "Resource": {
+                "Fn::Sub": "${LogBucket.Arn}/s3-access/*"
+              },
+              "Condition": {
+                "ArnLike": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:s3:::gpu-diag-evidence-${AWS::AccountId}-${AWS::Region}"
+                  }
+                },
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "EvidenceBucket": {
+      "Type": "AWS::S3::Bucket",
+      "DependsOn": "LogBucketPolicy",
+      "Properties": {
+        "BucketName": {
+          "Fn::Sub": "gpu-diag-evidence-${AWS::AccountId}-${AWS::Region}"
+        },
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "aws:kms",
+                "KMSMasterKeyID": {
+                  "Fn::GetAtt": [
+                    "EvidenceKey",
+                    "Arn"
+                  ]
+                }
+              },
+              "BucketKeyEnabled": true
+            }
+          ]
+        },
+        "VersioningConfiguration": {
+          "Status": "Enabled"
+        },
+        "ObjectLockEnabled": {
+          "Fn::If": [
+            "EnableLock",
+            true,
+            {
+              "Ref": "AWS::NoValue"
+            }
+          ]
+        },
+        "ObjectLockConfiguration": {
+          "Fn::If": [
+            "EnableLock",
+            {
+              "ObjectLockEnabled": "Enabled",
+              "Rule": {
+                "DefaultRetention": {
+                  "Mode": "GOVERNANCE",
+                  "Days": {
+                    "Ref": "ObjectLockDays"
+                  }
+                }
+              }
+            },
+            {
+              "Ref": "AWS::NoValue"
+            }
+          ]
+        },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "IgnorePublicAcls": true,
+          "BlockPublicPolicy": true,
+          "RestrictPublicBuckets": true
+        },
+        "OwnershipControls": {
+          "Rules": [
+            {
+              "ObjectOwnership": "BucketOwnerEnforced"
+            }
+          ]
+        },
+        "LoggingConfiguration": {
+          "DestinationBucketName": {
+            "Ref": "LogBucket"
+          },
+          "LogFilePrefix": "s3-access/"
+        },
+        "LifecycleConfiguration": {
+          "Rules": [
+            {
+              "Id": "ExpireTriage",
+              "Status": "Enabled",
+              "Prefix": "triage/",
+              "ExpirationInDays": {
+                "Ref": "RetentionDays"
+              },
+              "NoncurrentVersionExpiration": {
+                "NoncurrentDays": {
+                  "Ref": "RetentionDays"
+                }
+              }
+            }
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "gpu-diag-collector"
+          },
+          {
+            "Key": "DataClass",
+            "Value": "gpu-diagnostics"
+          }
+        ]
+      }
+    },
+    "EvidenceBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Properties": {
+        "Bucket": {
+          "Ref": "EvidenceBucket"
+        },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "DenyInsecureTransport",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                {
+                  "Fn::GetAtt": [
+                    "EvidenceBucket",
+                    "Arn"
+                  ]
+                },
+                {
+                  "Fn::Sub": "${EvidenceBucket.Arn}/*"
+                }
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            },
+            {
+              "Fn::If": [
+                "HasNodeRole",
+                {
+                  "Sid": "AllowNodeRolePutOnly",
+                  "Effect": "Allow",
+                  "Principal": {
+                    "AWS": {
+                      "Ref": "NodeRoleArn"
+                    }
+                  },
+                  "Action": [
+                    "s3:PutObject"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "${EvidenceBucket.Arn}/triage/*"
+                  },
+                  "Condition": {
+                    "Fn::If": [
+                      "HasVpce",
+                      {
+                        "StringEquals": {
+                          "aws:SourceVpce": {
+                            "Ref": "S3VpcEndpointId"
+                          }
+                        }
+                      },
+                      {
+                        "Ref": "AWS::NoValue"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "Ref": "AWS::NoValue"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "CollectorNodePolicy": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "Description": "GPU node: upload-only + KMS encrypt (least privilege).",
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "PutEvidenceOnly",
+              "Effect": "Allow",
+              "Action": [
+                "s3:PutObject"
+              ],
+              "Resource": {
+                "Fn::Sub": "${EvidenceBucket.Arn}/triage/*"
+              }
+            },
+            {
+              "Sid": "KmsEncryptForUpload",
+              "Effect": "Allow",
+              "Action": [
+                "kms:GenerateDataKey",
+                "kms:Decrypt"
+              ],
+              "Resource": {
+                "Fn::GetAtt": [
+                  "EvidenceKey",
+                  "Arn"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    "OperatorReadPolicy": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "Description": "Evidence fetcher: read-only + KMS decrypt, prefix-scoped.",
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "GetEvidence",
+              "Effect": "Allow",
+              "Action": [
+                "s3:GetObject",
+                "s3:GetObjectVersion"
+              ],
+              "Resource": {
+                "Fn::Sub": "${EvidenceBucket.Arn}/triage/*"
+              }
+            },
+            {
+              "Sid": "ListTriageOnly",
+              "Effect": "Allow",
+              "Action": [
+                "s3:ListBucket"
+              ],
+              "Resource": {
+                "Fn::GetAtt": [
+                  "EvidenceBucket",
+                  "Arn"
+                ]
+              },
+              "Condition": {
+                "StringLike": {
+                  "s3:prefix": [
+                    "triage/*"
+                  ]
+                }
+              }
+            },
+            {
+              "Sid": "KmsDecrypt",
+              "Effect": "Allow",
+              "Action": [
+                "kms:Decrypt"
+              ],
+              "Resource": {
+                "Fn::GetAtt": [
+                  "EvidenceKey",
+                  "Arn"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    "OperatorRunPolicy": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "Description": "Collector invoker: SendCommand on THIS document to tagged nodes only.",
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "SendToThisDocument",
+              "Effect": "Allow",
+              "Action": [
+                "ssm:SendCommand"
+              ],
+              "Resource": {
+                "Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/GpuDiagCollect-${AWS::StackName}"
+              }
+            },
+            {
+              "Sid": "SendToTaggedInstancesOnly",
+              "Effect": "Allow",
+              "Action": [
+                "ssm:SendCommand"
+              ],
+              "Resource": {
+                "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "ssm:resourceTag/gpu-diag": "enabled"
+                }
+              }
+            },
+            {
+              "Sid": "MonitorInvocations",
+              "Effect": "Allow",
+              "Action": [
+                "ssm:GetCommandInvocation",
+                "ssm:ListCommandInvocations",
+                "ssm:ListCommands"
+              ],
+              "Resource": "*"
+            }
+          ]
+        }
+      }
+    },
+    "GpuDiagDocument": {
+      "Type": "AWS::SSM::Document",
+      "Properties": {
+        "Name": {
+          "Fn::Sub": "GpuDiagCollect-${AWS::StackName}"
+        },
+        "DocumentType": "Command",
+        "DocumentFormat": "JSON",
+        "UpdateMethod": "NewVersion",
+        "Content": {
+          "schemaVersion": "2.2",
+          "description": "Self-contained GPU diagnostics collector (pinned script embedded).",
+          "parameters": {
+            "triageBucket": {
+              "type": "String",
+              "default": {
+                "Fn::Sub": "${EvidenceBucket}"
+              }
+            },
+            "s3Prefix": {
+              "type": "String",
+              "default": ""
+            },
+            "extended": {
+              "type": "String",
+              "default": "--extended",
+              "allowedValues": [
+                "",
+                "--extended"
+              ]
+            },
+            "region": {
+              "type": "String",
+              "default": {
+                "Fn::Sub": "${AWS::Region}"
+              }
+            }
+          },
+          "mainSteps": [
+            {
+              "action": "aws:runShellScript",
+              "name": "collectGpuDiagnostics",
+              "inputs": {
+                "timeoutSeconds": "1200",
+                "runCommand": [
+                  "set -euo pipefail",
+                  "echo 'IyEvYmluL2Jhc2gKIyBQYXRjaGVkOiBmaXhlZCBudmlkaWEtYnVnLXJlcG9ydCBzdWNjZXNzLWRldGVjdGlvbiBnbG9iIHRvIG1hdGNoIG52aWRpYS1idWctcmVwb3J0Ki5sb2cuZ3ouCgpzZXQgLWV1byBwaXBlZmFpbAoKIyA9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PQojIFVzYWdlOiBQcmludHMgaGVscCB0ZXh0IGRlc2NyaWJpbmcgYWxsIHN1cHBvcnRlZCBmbGFncyBhbmQgZXhhbXBsZSBpbnZvY2F0aW9ucy4KIyA9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PQp1c2FnZSgpIHsKICAgIGVjaG8gIlVzYWdlOiAkMCAtYiA8czMtYnVja2V0PiBbLXAgPHMzLXByZWZpeD5dIFstciA8YXdzLXJlZ2lvbj5dIFstLXRhcl0gWy0tZXh0ZW5kZWRdIgogICAgZWNobyAiIgogICAgZWNobyAiICAtYiAgICAgICAgICBTMyBidWNrZXQgbmFtZSAocmVxdWlyZWQpIgogICAgZWNobyAiICAtcCAgICAgICAgICBTMyBwcmVmaXggKGRlZmF1bHQ6IGdwdS1kaWFnLzxob3N0bmFtZT4vPHRpbWVzdGFtcD4pIgogICAgZWNobyAiICAtciAgICAgICAgICBBV1MgcmVnaW9uIChkZWZhdWx0OiB1cy1lYXN0LTEpIgogICAgZWNobyAiICAtLXRhciAgICAgICBDb21wcmVzcyBvdXRwdXQgdG8gYSBzaW5nbGUgdGFyLmd6IGJlZm9yZSB1cGxvYWQiCiAgICBlY2hvICIgIC0tZXh0ZW5kZWQgIEluY2x1ZGUgb3B0aW9uYWwgY29sbGVjdGlvbnMgKEVGQSwgTlZTd2l0Y2gsIFBDSWUgQUVSLCIKICAgIGVjaG8gIiAgICAgICAgICAgICAgTlVNQS9ESU1NLCBJUE1JIFNFTCwga2VybmVsIHRhaW50LCBldGMuKS4gRGVmYXVsdDogT0ZGLiIKICAgIGVjaG8gIiIKICAgIGVjaG8gIkV4YW1wbGVzOiIKICAgIGVjaG8gIiAgJDAgLWIgbXktZGlhZy1idWNrZXQgLXAgdHJpYWdlL1AxMjM0NTY3ODkiCiAgICBlY2hvICIgICQwIC1iIG15LWRpYWctYnVja2V0IC1wIHRyaWFnZS9QMTIzNDU2Nzg5IC0tZXh0ZW5kZWQiCiAgICBlY2hvICIgICQwIC1iIG15LWRpYWctYnVja2V0IC1wIHRyaWFnZS9QMTIzNDU2Nzg5IC0tdGFyIgogICAgZXhpdCAxCn0KCiMgPT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0KIyBBcmd1bWVudCBwYXJzaW5nOiByZWFkcyBmbGFncyBmcm9tIHRoZSBjb21tYW5kIGxpbmUgYW5kIHNldHMgcnVudGltZSB2YXJpYWJsZXMuCiMgPT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0KUzNfQlVDS0VUPSIiClMzX1BSRUZJWD0iIgpBV1NfUkVHSU9OPSJ1cy1lYXN0LTEiClVQTE9BRF9UQVI9MApFWFRFTkRFRD0wCgp3aGlsZSBbICQjIC1ndCAwIF07IGRvCiAgY2FzZSAiJDEiIGluCiAgICAtYikgUzNfQlVDS0VUPSIkMiI7IHNoaWZ0IDIgOzsKICAgIC1wKSBTM19QUkVGSVg9IiQyIjsgc2hpZnQgMiA7OwogICAgLXIpIEFXU19SRUdJT049IiQyIjsgc2hpZnQgMiA7OwogICAgLS10YXIpIFVQTE9BRF9UQVI9MTsgc2hpZnQgOzsKICAgIC0tZXh0ZW5kZWQpIEVYVEVOREVEPTE7IHNoaWZ0IDs7CiAgICAtaHwtLWhlbHApIHVzYWdlIDs7CiAgICAqKSBlY2hvICJVbmtub3duIGFyZzogJDEiOyB1c2FnZSA7OwogIGVzYWMKZG9uZQoKaWYgWyAteiAiJFMzX0JVQ0tFVCIgXTsgdGhlbgogICAgZWNobyAiRVJST1I6IFMzIGJ1Y2tldCBpcyByZXF1aXJlZC4iCiAgICB1c2FnZQpmaQoKIyA9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PQojIFNldHVwOiBkZXJpdmVzIGhvc3RuYW1lLCB0aW1lc3RhbXAsIG91dHB1dCBkaXJlY3RvcnksIGFuZCBTMyB0YXJnZXQgcHJlZml4LgojID09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09CkhPU1ROQU1FPSQoaG9zdG5hbWUpClRJTUVTVEFNUD0kKGRhdGUgLXUgKyIlWS0lbS0lZFQlSC0lTS0lU1oiKQoKaWYgWyAteiAiJFMzX1BSRUZJWCIgXTsgdGhlbgogICAgUzNfUFJFRklYPSJncHUtZGlhZy8ke0hPU1ROQU1FfS8ke1RJTUVTVEFNUH0iCmZpCgpPVVRESVI9JChta3RlbXAgLWQgL3RtcC9ncHVfZGlhZ19YWFhYWFgpClNVTU1BUlk9IiR7T1VURElSfS9zdW1tYXJ5LnR4dCIKCmVjaG8gIj09PSBHUFUgRGlhZ25vc3RpY3MgQ29sbGVjdGlvbiA9PT0iIHwgdGVlICIkU1VNTUFSWSIKZWNobyAiSG9zdDogJHtIT1NUTkFNRX0iIHwgdGVlIC1hICIkU1VNTUFSWSIKZWNobyAiVGltZTogJHtUSU1FU1RBTVB9IiB8IHRlZSAtYSAiJFNVTU1BUlkiCmVjaG8gIk91dHB1dDogJHtPVVRESVJ9IiB8IHRlZSAtYSAiJFNVTU1BUlkiCmVjaG8gIlMzIFRhcmdldDogczM6Ly8ke1MzX0JVQ0tFVH0vJHtTM19QUkVGSVh9LyIgfCB0ZWUgLWEgIiRTVU1NQVJZIgplY2hvICJVcGxvYWQgbW9kZTogJChbICRVUExPQURfVEFSIC1lcSAxIF0gJiYgZWNobyB0YXIuZ3ogfHwgZWNobyBkaXJlY3RvcnkpIiB8IHRlZSAtYSAiJFNVTU1BUlkiCmVjaG8gIkV4dGVuZGVkIG1vZGU6ICQoWyAkRVhURU5ERUQgLWVxIDEgXSAmJiBlY2hvIE9OIHx8IGVjaG8gT0ZGKSIgfCB0ZWUgLWEgIiRTVU1NQVJZIgplY2hvICI9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PSIgfCB0ZWUgLWEgIiRTVU1NQVJZIgoKIyA9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PQojIHJ1bl90ZXN0OiBoZWxwZXIgZnVuY3Rpb24gdGhhdCBleGVjdXRlcyBhIGNvbW1hbmQsIGNhcHR1cmVzIGl0cyBvdXRwdXQgdG8gYQojIGZpbGUsIGFuZCBsb2dzIFNVQ0NFU1Mgb3IgRkFJTEVEICh3aXRoIGV4aXQgY29kZSkgdG8gdGhlIHN1bW1hcnkuCiMgPT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0KcnVuX3Rlc3QoKSB7CiAgICBsb2NhbCB0ZXN0X25hbWU9IiQxIgogICAgbG9jYWwgb3V0cHV0X2ZpbGU9IiQyIgogICAgc2hpZnQgMgogICAgbG9jYWwgY21kPSIkKiIKCiAgICBlY2hvICIiIHwgdGVlIC1hICIkU1VNTUFSWSIKICAgIGVjaG8gIlske3Rlc3RfbmFtZX1dIFJ1bm5pbmc6ICR7Y21kfSIgfCB0ZWUgLWEgIiRTVU1NQVJZIgoKICAgIHNldCArZQogICAgZXZhbCAiJGNtZCIgPiAiJG91dHB1dF9maWxlIiAyPiYxCiAgICBsb2NhbCByYz0kPwogICAgc2V0IC1lCgogICAgaWYgWyAkcmMgLWVxIDAgXTsgdGhlbgogICAgICAgIGVjaG8gIlske3Rlc3RfbmFtZX1dIFNVQ0NFU1MiIHwgdGVlIC1hICIkU1VNTUFSWSIKICAgIGVsc2UKICAgICAgICBlY2hvICJbJHt0ZXN0X25hbWV9XSBGQUlMRUQgKGV4aXQgY29kZTogJHtyY30pIiB8IHRlZSAtYSAiJFNVTU1BUlkiCiAgICBmaQp9CgojID09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09CiMgbnZpZGlhLWJ1Zy1yZXBvcnQ6IHJ1bnMgTlZJRElBJ3Mgb2ZmaWNpYWwgYnVnIHJlcG9ydCB0b29sIHRvIGNvbGxlY3QgYSBmdWxsCiMgZHJpdmVyIGFuZCBHUFUgc3RhdGUgc25hcHNob3QuIFdyYXBwZWQgaW4gYSAzMDBzIHRpbWVvdXQgdG8gcHJldmVudCBoYW5ncwojIG9uIHdlZGdlZCBub2Rlcy4gQ2hlY2tzIGZvciBjb21wcmVzc2VkIGFuZCB1bmNvbXByZXNzZWQgb3V0cHV0IHZhcmlhbnRzLgojID09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09CmVjaG8gIiIgfCB0ZWUgLWEgIiRTVU1NQVJZIgplY2hvICJbbnZpZGlhLWJ1Zy1yZXBvcnRdIFJ1bm5pbmc6IG52aWRpYS1idWctcmVwb3J0LnNoICh0aW1lb3V0PTMwMHMpIiB8IHRlZSAtYSAiJFNVTU1BUlkiCmlmIFtbIC14IC91c3IvYmluL252aWRpYS1idWctcmVwb3J0LnNoIF1dOyB0aGVuCiAgICBjZCAiJE9VVERJUiIgfHwgZXhpdCAxCiAgICBpZiB0aW1lb3V0IC0ta2lsbC1hZnRlcj0zMCAzMDAgL3Vzci9iaW4vbnZpZGlhLWJ1Zy1yZXBvcnQuc2ggMj4mMSB8IHRlZSAtYSAiJFNVTU1BUlkiOyB0aGVuCiAgICAgICAgcmNfbmJyPTAKICAgIGVsc2UKICAgICAgICByY19uYnI9JD8KICAgIGZpCiAgICBpZiBscyAiJE9VVERJUiIvbnZpZGlhLWJ1Zy1yZXBvcnQqLmxvZy5neiAmPi9kZXYvbnVsbDsgdGhlbgogICAgICAgIGVjaG8gIltudmlkaWEtYnVnLXJlcG9ydF0gU1VDQ0VTUyDigJQgY29tcHJlc3NlZCBsb2cgZ2VuZXJhdGVkIiB8IHRlZSAtYSAiJFNVTU1BUlkiCiAgICBlbGlmIGxzICIkT1VURElSIi9udmlkaWEtYnVnLXJlcG9ydCoubG9nICY+L2Rldi9udWxsOyB0aGVuCiAgICAgICAgZWNobyAiW252aWRpYS1idWctcmVwb3J0XSBTVUNDRVNTIOKAlCBsb2cgZ2VuZXJhdGVkICh1bmNvbXByZXNzZWQpIiB8IHRlZSAtYSAiJFNVTU1BUlkiCiAgICBlbGlmIFsgIiRyY19uYnIiIC1lcSAxMjQgXSB8fCBbICIkcmNfbmJyIiAtZXEgMTM3IF07IHRoZW4KICAgICAgICBlY2hvICJbbnZpZGlhLWJ1Zy1yZXBvcnRdIFRJTUVEIE9VVCBhZnRlciAzMDBzIChyYz0kcmNfbmJyKSDigJQgbm9kZSBsaWtlbHkgd2VkZ2VkIiB8IHRlZSAtYSAiJFNVTU1BUlkiCiAgICBlbHNlCiAgICAgICAgZWNobyAiW252aWRpYS1idWctcmVwb3J0XSBXQVJOSU5HIOKAlCBubyBvdXRwdXQgZmlsZSBmb3VuZCAocmM9JHJjX25icikiIHwgdGVlIC1hICIkU1VNTUFSWSIKICAgIGZpCmVsc2UKICAgIGVjaG8gIltudmlkaWEtYnVnLXJlcG9ydF0gU0tJUFBFRCDigJQgbnZpZGlhLWJ1Zy1yZXBvcnQuc2ggbm90IGZvdW5kIiB8IHRlZSAtYSAiJFNVTU1BUlkiCmZpCgojID09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09CiMgbnZpZGlhLXNtaTogY29sbGVjdHMgYmFzaWMgR1BVIHN0YXR1cyBhbmQgZnVsbCBxdWVyeSBvdXRwdXQgaW5jbHVkaW5nIGRyaXZlcgojIHZlcnNpb24sIG1lbW9yeSB1c2FnZSwgcG93ZXIgZHJhdywgdGVtcGVyYXR1cmUsIGFuZCBwZXItR1BVIGRldGFpbHMuCiMgPT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0KcnVuX3Rlc3QgIm52aWRpYS1zbWkiICIke09VVERJUn0vbnZpZGlhLXNtaS50eHQiICJudmlkaWEtc21pIgpydW5fdGVzdCAibnZpZGlhLXNtaS1xdWVyeSIgIiR7T1VURElSfS9udmlkaWEtc21pLXF1ZXJ5LnR4dCIgIm52aWRpYS1zbWkgLXEiCgojID09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09CiMgTlZMaW5rOiBjb2xsZWN0cyBOVkxpbmsgc3RhdHVzIGFuZCBlcnJvciBjb3VudGVycyBhY3Jvc3MgYWxsIEdQVSBsaW5rcy4KIyBVc2VkIHRvIGRldGVjdCBmYWJyaWMgZmF1bHRzLCBsaW5rIGZhaWx1cmVzLCBhbmQgZXJyb3IgYWNjdW11bGF0aW9uLgojID09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09CnJ1bl90ZXN0ICJudmxpbmstc3RhdHVzIiAiJHtPVVRESVJ9L252bGluay1zdGF0dXMudHh0IiAibnZpZGlhLXNtaSBudmxpbmsgLXMiCnJ1bl90ZXN0ICJudmxpbmstZXJyb3JzIiAiJHtPVVRESVJ9L252bGluay1lcnJvcnMudHh0IiAibnZpZGlhLXNtaSBudmxpbmsgLWUiCgojID09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09CiMgS2VybmVsIC8gZHJpdmVyIGxvZ3M6IGV4dHJhY3RzIE5WSURJQSBhbmQgTlZMaW5rIHJlbGF0ZWQga2VybmVsIG1lc3NhZ2VzCiMgYW5kIFhpZCBlcnJvcnMgZnJvbSBqb3VybmFsY3RsIChwcmVmZXJyZWQpIHdpdGggZG1lc2cgYXMgZmFsbGJhY2suCiMgWGlkIGVycm9ycyBpbmRpY2F0ZSBHUFUgaGFyZHdhcmUgb3IgZHJpdmVyIGZhdWx0cy4KIyBBbHNvIGNvbGxlY3RzIGxvYWRlZCBOVklESUEga2VybmVsIG1vZHVsZXMgYW5kIGRyaXZlciBtb2R1bGUgbWV0YWRhdGEuCiMgPT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0KcnVuX3Rlc3QgImtlcm5lbC1udmxpbmsiICIke09VVERJUn0va2VybmVsLW52bGluay50eHQiIFwKICAiam91cm5hbGN0bCAtayAtYiAyPi9kZXYvbnVsbCB8IGdyZXAgLWkgbnZsaW5rIHx8IGRtZXNnIC0tY3RpbWUgfCBncmVwIC1pIG52bGluayIKcnVuX3Rlc3QgImtlcm5lbC1udmlkaWEiICIke09VVERJUn0va2VybmVsLW52aWRpYS50eHQiIFwKICAiam91cm5hbGN0bCAtayAtYiAyPi9kZXYvbnVsbCB8IGdyZXAgLWkgbnZpZGlhIHx8IGRtZXNnIC0tY3RpbWUgfCBncmVwIC1pIG52aWRpYSIKcnVuX3Rlc3QgImtlcm5lbC14aWQiICIke09VVERJUn0va2VybmVsLXhpZC50eHQiIFwKICAiam91cm5hbGN0bCAtayAtYiAyPi9kZXYvbnVsbCB8IGdyZXAgLWlFICdYaWR8R1BVIGhhcyBmYWxsZW4nIHx8IGRtZXNnIC0tY3RpbWUgfCBncmVwIC1pRSAnWGlkfEdQVSBoYXMgZmFsbGVuJyIKcnVuX3Rlc3QgImxzbW9kLW52aWRpYSIgIiR7T1VURElSfS9sc21vZC1udmlkaWEudHh0IiAibHNtb2QgfCBncmVwIC1pIG52IgpydW5fdGVzdCAibnZpZGlhLW1vZGluZm8iICIke09VVERJUn0vbnZpZGlhLW1vZGluZm8udHh0IiAibW9kaW5mbyBudmlkaWEiCgojID09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09CiMgRmFicmljIE1hbmFnZXI6IGNvbGxlY3RzIHRoZSBzZXJ2aWNlIHN0YXR1cywgdmVyc2lvbiwgYW5kIGxhc3QgNTBNQiBvZiB0aGUKIyBGYWJyaWMgTWFuYWdlciBsb2cuIEZhYnJpYyBNYW5hZ2VyIG1hbmFnZXMgTlZTd2l0Y2ggYW5kIE5WTGluayBmYWJyaWMKIyB0b3BvbG9neSBvbiBtdWx0aS1HUFUgaW5zdGFuY2VzIChlLmcuIHA0ZCwgcDUpLgojID09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09CnJ1bl90ZXN0ICJmYWJyaWNtYW5hZ2VyLXN0YXR1cyIgIiR7T1VURElSfS9mYWJyaWNtYW5hZ2VyLXN0YXR1cy50eHQiIFwKICAic3lzdGVtY3RsIHN0YXR1cyBudmlkaWEtZmFicmljbWFuYWdlciAyPi9kZXYvbnVsbCB8fCBzZXJ2aWNlIG52aWRpYS1mYWJyaWNtYW5hZ2VyIHN0YXR1cyAyPi9kZXYvbnVsbCB8fCBlY2hvICdmYWJyaWNtYW5hZ2VyIHNlcnZpY2Ugbm90IGZvdW5kJyIKcnVuX3Rlc3QgImZhYnJpY21hbmFnZXItdmVyc2lvbiIgIiR7T1VURElSfS9mYWJyaWNtYW5hZ2VyLXZlcnNpb24udHh0IiBcCiAgIm52LWZhYnJpY21hbmFnZXIgLS12ZXJzaW9uIDI+L2Rldi9udWxsIHx8IC91c3IvYmluL252LWZhYnJpY21hbmFnZXIgLS12ZXJzaW9uIDI+L2Rldi9udWxsIHx8IGVjaG8gJ252LWZhYnJpY21hbmFnZXIgYmluYXJ5IG5vdCBmb3VuZCciCnJ1bl90ZXN0ICJmYWJyaWNtYW5hZ2VyLWxvZy10YWlsIiAiJHtPVVRESVJ9L2ZhYnJpY21hbmFnZXItbG9nLXRhaWwudHh0IiBcCiAgInRhaWwgLWMgNTBNIC92YXIvbG9nL2ZhYnJpY21hbmFnZXIubG9nIDI+L2Rldi9udWxsIHx8IGVjaG8gJ25vIC92YXIvbG9nL2ZhYnJpY21hbmFnZXIubG9nJyIKCiMgPT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0KIyBGaXJtd2FyZSBpbnZlbnRvcnk6IGNvbGxlY3RzIHBlci1HUFUgZmlybXdhcmUgdmVyc2lvbnMgaW5jbHVkaW5nIFZCSU9TLAojIGRyaXZlciwgaW5mb3JvbSwgYW5kIEdTUCBmaXJtd2FyZS4gRmFsbHMgYmFjayB0byBhIHF1ZXJ5IHdpdGhvdXQKIyBnc3AuZmlybXdhcmUudmVyc2lvbiBmb3IgR1BVIHR5cGVzIHRoYXQgZG8gbm90IGV4cG9zZSB0aGF0IGZpZWxkLgojID09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09CnJ1bl90ZXN0ICJmaXJtd2FyZS1pbnZlbnRvcnkiICIke09VVERJUn0vZmlybXdhcmUtaW52ZW50b3J5LnR4dCIgXAogICJudmlkaWEtc21pIC0tZm9ybWF0PWNzdiAtLXF1ZXJ5LWdwdT1pbmRleCxuYW1lLHNlcmlhbCx1dWlkLHZiaW9zX3ZlcnNpb24sZHJpdmVyX3ZlcnNpb24saW5mb3JvbS5pbWcsaW5mb3JvbS5vZW0sZ3NwLmZpcm13YXJlLnZlcnNpb24gMj4vZGV2L251bGwgfHwgbnZpZGlhLXNtaSAtLWZvcm1hdD1jc3YgLS1xdWVyeS1ncHU9aW5kZXgsbmFtZSxzZXJpYWwsdXVpZCx2Ymlvc192ZXJzaW9uLGRyaXZlcl92ZXJzaW9uLGluZm9yb20uaW1nLGluZm9yb20ub2VtIgoKIyA9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PQojIEFkZGl0aW9uYWwgR1BVIGNvbnRleHQ6IGNvbGxlY3RzIEdQVSB0b3BvbG9neSAoTlZMaW5rL1BDSWUgaW50ZXJjb25uZWN0IG1hcCksCiMgRUNDIGVycm9yIGNvdW50cywgcm93IHJlbWFwcGVyIHN0YXRlICh1c2VkIHRvIGRldGVjdCByZW1hcHBlZC9yZXRpcmVkIHJvd3MpLAojIGFuZCBPUy9rZXJuZWwvdXB0aW1lIGluZm9ybWF0aW9uLgojID09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09CnJ1bl90ZXN0ICJncHUtdG9wb2xvZ3kiICIke09VVERJUn0vbnZpZGlhLXRvcG8udHh0IiAibnZpZGlhLXNtaSB0b3BvIC1tIgpydW5fdGVzdCAiZWNjLWVycm9ycyIgIiR7T1VURElSfS9udmlkaWEtZWNjLnR4dCIgIm52aWRpYS1zbWkgLXEgLWQgRUNDIgpydW5fdGVzdCAicm93LXJlbWFwLXN0YXRlIiAiJHtPVVRESVJ9L3Jvdy1yZW1hcC1zdGF0ZS50eHQiIFwKICAibnZpZGlhLXNtaSAtcSAtZCBST1dfUkVNQVBQRVIgMj4vZGV2L251bGwgfHwgbnZpZGlhLXNtaSAtLXF1ZXJ5LWdwdT1pbmRleCxyZW1hcHBlZF9yb3dzLmNvcnJlY3RhYmxlLHJlbWFwcGVkX3Jvd3MudW5jb3JyZWN0YWJsZSxyZW1hcHBlZF9yb3dzLnBlbmRpbmcscmVtYXBwZWRfcm93cy5mYWlsdXJlIC0tZm9ybWF0PWNzdiIKcnVuX3Rlc3QgIm9zLWluZm8iICIke09VVERJUn0vb3MtaW5mby50eHQiIFwKICAidW5hbWUgLWE7IGVjaG8gJy0tLSc7IGNhdCAvZXRjL29zLXJlbGVhc2UgMj4vZGV2L251bGwgfHwgY2F0IC9ldGMvc3lzdGVtLXJlbGVhc2UgMj4vZGV2L251bGw7IGVjaG8gJy0tLSc7IHVwdGltZSIKCiMgPT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0KIyBDb21wYXRpYmlsaXR5IGFsaWFzZXM6IGNvcGllcyBrZXJuZWwtbnZpZGlhLnR4dCBhbmQga2VybmVsLW52bGluay50eHQgdG8KIyBkbWVzZy1udmlkaWEudHh0IGFuZCBkbWVzZy1udmxpbmsudHh0IHNvIHRoYXQgYW55IHRvb2xpbmcgb3IgZGFzaGJvYXJkcwojIHJlZmVyZW5jaW5nIHRoZSBvbGRlciBmaWxlbmFtZXMgY29udGludWUgdG8gd29yayBhbG9uZ3NpZGUgdGhlIG5ldyBuYW1lcy4KIyA9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PQppZiBbIC1mICIkT1VURElSL2tlcm5lbC1udmlkaWEudHh0IiBdOyB0aGVuCiAgICBjcCAiJE9VVERJUi9rZXJuZWwtbnZpZGlhLnR4dCIgIiRPVVRESVIvZG1lc2ctbnZpZGlhLnR4dCIgMj4vZGV2L251bGwgfHwgdHJ1ZQpmaQppZiBbIC1mICIkT1VURElSL2tlcm5lbC1udmxpbmsudHh0IiBdOyB0aGVuCiAgICBjcCAiJE9VVERJUi9rZXJuZWwtbnZsaW5rLnR4dCIgIiRPVVRESVIvZG1lc2ctbnZsaW5rLnR4dCIgMj4vZGV2L251bGwgfHwgdHJ1ZQpmaQoKIyA9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PQojIEV4dGVuZGVkIGNvbGxlY3Rpb25zICgtLWV4dGVuZGVkIGZsYWcgcmVxdWlyZWQpOiBvcHRpb25hbCBkZWVwZXIgZGlhZ25vc3RpY3MKIyBpbmNsdWRpbmcgRUZBIG5ldHdvcmtpbmcgY291bnRlcnMsIE5WU3dpdGNoIFBDSWUgdG9wb2xvZ3ksIFBDSWUgQUVSIGVycm9yCiMgcmVnaXN0ZXJzLCBOVU1BL21lbW9yeSBESU1NIGluZm8sIElQTUkgc3lzdGVtIGV2ZW50IGxvZywgYW5kIEVDMiBpbnN0YW5jZQojIG1ldGFkYXRhLiBEaXNhYmxlZCBieSBkZWZhdWx0IHRvIGtlZXAgc3RhbmRhcmQgcnVucyBmYXN0IGFuZCBsaWdodHdlaWdodC4KIyA9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PQppZiBbICIkRVhURU5ERUQiIC1lcSAxIF07IHRoZW4KICBlY2hvICIiIHwgdGVlIC1hICIkU1VNTUFSWSIKICBlY2hvICI9PT0gRXh0ZW5kZWQgY29sbGVjdGlvbnMgKC0tZXh0ZW5kZWQpID09PSIgfCB0ZWUgLWEgIiRTVU1NQVJZIgoKICAjIE5WTGluayBjYXBhYmlsaXR5IGZsYWdzIHBlciBsaW5rCiAgcnVuX3Rlc3QgIm52bGluay1jYXBhYmlsaXRpZXMiICIke09VVERJUn0vbnZsaW5rLWNhcGFiaWxpdGllcy50eHQiICJudmlkaWEtc21pIG52bGluayAtYyIKCiAgIyBLZXJuZWwgdGFpbnQgZmxhZ3Mg4oCUIGluZGljYXRlcyB3aGV0aGVyIGFuIHVuc3VwcG9ydGVkIG9yIG91dC1vZi10cmVlIG1vZHVsZQogICMgaGFzIGJlZW4gbG9hZGVkLCB3aGljaCBjYW4gYWZmZWN0IGRyaXZlciBzdGFiaWxpdHkKICBydW5fdGVzdCAia2VybmVsLXRhaW50IiAiJHtPVVRESVJ9L2tlcm5lbC10YWludC50eHQiIFwKICAgICJjYXQgL3Byb2Mvc3lzL2tlcm5lbC90YWludGVkOyBlY2hvICctLS0nOyBkbWVzZyAyPi9kZXYvbnVsbCB8IGdyZXAgLWkgdGFpbnQgfHwgam91cm5hbGN0bCAtayAtYiAyPi9kZXYvbnVsbCB8IGdyZXAgLWkgdGFpbnQiCgogICMgTGFzdCAxMDAwIGxpbmVzIG9mIEZhYnJpYyBNYW5hZ2VyIGpvdXJuYWwgZm9yIGRldGFpbGVkIGZhYnJpYyBldmVudCBoaXN0b3J5CiAgcnVuX3Rlc3QgImZhYnJpY21hbmFnZXItam91cm5hbCIgIiR7T1VURElSfS9mYWJyaWNtYW5hZ2VyLWpvdXJuYWwudHh0IiBcCiAgICAiam91cm5hbGN0bCAtdSBudmlkaWEtZmFicmljbWFuYWdlciAtYiAyPi9kZXYvbnVsbCB8IHRhaWwgLTEwMDAgfHwgZWNobyAnbm8gam91cm5hbCBlbnRyaWVzJyIKCiAgIyBFRkEgKEVsYXN0aWMgRmFicmljIEFkYXB0ZXIpIGRldmljZSBpbmZvLCBwb3J0IHN0YXRlLCBhbmQgcGVyZm9ybWFuY2UgY291bnRlcnMuCiAgIyBVc2VkIHRvIGRpYWdub3NlIEVGQS1yZWxhdGVkIGNvbm5lY3Rpdml0eSBpc3N1ZXMgb24gSFBDL0dQVSBpbnN0YW5jZXMuCiAgcnVuX3Rlc3QgImVmYS1kZXZpY2VzIiAiJHtPVVRESVJ9L2VmYS1kZXZpY2VzLnR4dCIgImlidl9kZXZpbmZvIDI+L2Rldi9udWxsIHx8IGVjaG8gJ2lidl9kZXZpbmZvIG5vdCBpbnN0YWxsZWQnIgogIHJ1bl90ZXN0ICJlZmEtc3RhdHVzIiAiJHtPVVRESVJ9L2VmYS1zdGF0dXMudHh0IiAiaWJzdGF0IDI+L2Rldi9udWxsIHx8IGVjaG8gJ2lic3RhdCBub3QgaW5zdGFsbGVkJyIKICBydW5fdGVzdCAiZWZhLXBlcmZjb3VudGVycyIgIiR7T1VURElSfS9lZmEtcGVyZmNvdW50ZXJzLnR4dCIgXAogICAgImZvciBkIGluIC9zeXMvY2xhc3MvaW5maW5pYmFuZC8qL3BvcnRzLyovY291bnRlcnMvKjsgZG8gZWNobyBcIlwkZDogXCQoY2F0IFwkZCAyPi9kZXYvbnVsbClcIjsgZG9uZSIKICBydW5fdGVzdCAiZWZhLXN5c2NsYXNzIiAiJHtPVVRESVJ9L2VmYS1zeXNjbGFzcy50eHQiIFwKICAgICJscyAtbGEgL3N5cy9jbGFzcy9pbmZpbmliYW5kLyAyPi9kZXYvbnVsbCIKCiAgIyBHUFUgcGVlci10by1wZWVyIHRvcG9sb2d5IGFuZCBOVlN3aXRjaCBQQ0llIGRldmljZSBsaXN0aW5nIHdpdGggZmFicmljCiAgIyBtYW5hZ2VyIHRvcG9sb2d5IGZpbGVzIGZvciBtdWx0aS1HUFUgaW50ZXJjb25uZWN0IGFuYWx5c2lzCiAgcnVuX3Rlc3QgImdwdS10b3BvbG9neS1wMnAiICIke09VVERJUn0vbnZpZGlhLXRvcG8tcDJwLnR4dCIgXAogICAgIm52aWRpYS1zbWkgdG9wbyAtcDJwIHJuIDI+L2Rldi9udWxsIHx8IGVjaG8gJ3AycCB0b3BvIG5vdCBzdXBwb3J0ZWQnIgogIHJ1bl90ZXN0ICJudnN3aXRjaC1sc3BjaSIgIiR7T1VURElSfS9udnN3aXRjaC1sc3BjaS50eHQiIFwKICAgICJsc3BjaSAtZCAxMGRlOiAtdnZ2IHwgZ3JlcCAtQjIgLUEyNSAnTlZTd2l0Y2hcfEJyaWRnZScgMj4vZGV2L251bGwgfHwgbHNwY2kgLWQgMTBkZToiCiAgcnVuX3Rlc3QgIm52c3dpdGNoLWZtLXRvcG9sb2d5IiAiJHtPVVRESVJ9L252c3dpdGNoLWZtLXRvcG9sb2d5LnR4dCIgXAogICAgImxzIC1sYSAvdmFyL2xvZy9udmlkaWEtZmFicmljbWFuYWdlci8gMj4vZGV2L251bGw7IGhlYWQgLTIwMDAgL3Zhci9sb2cvbnZpZGlhLWZhYnJpY21hbmFnZXIvdG9wb2xvZ3kqIDI+L2Rldi9udWxsIHx8IGVjaG8gJ25vIGZtIHRvcG9sb2d5IGZpbGVzJyIKCiAgIyBQQ0llIEFFUiAoQWR2YW5jZWQgRXJyb3IgUmVwb3J0aW5nKSByZWdpc3RlcnMg4oCUIGNhcHR1cmVzIGNvcnJlY3RhYmxlIGFuZAogICMgdW5jb3JyZWN0YWJsZSBQQ0llIGJ1cyBlcnJvcnMgcGVyIGRldmljZSwgdXNlZnVsIGZvciBkaWFnbm9zaW5nIGhhcmR3YXJlIGZhdWx0cwogIHJ1bl90ZXN0ICJwY2llLWFlciIgIiR7T1VURElSfS9wY2llLWFlci50eHQiIFwKICAgICJmb3IgZCBpbiAvc3lzL2J1cy9wY2kvZGV2aWNlcy8qL2Flcl9kZXZfKjsgZG8gWyAtciBcIlwkZFwiIF0gJiYgZWNobyBcIj09PSBcJGQgPT09XCIgJiYgY2F0IFwiXCRkXCIgMj4vZGV2L251bGw7IGRvbmUiCgogICMgUENJZSBsaW5rIHdpZHRoIGFuZCBnZW5lcmF0aW9uIHBlciBHUFUg4oCUIGRldGVjdHMgbGluayBkZWdyYWRhdGlvbgogICMgKGUuZy4gcnVubmluZyBhdCB4OCBpbnN0ZWFkIG9mIGV4cGVjdGVkIHgxNikKICBydW5fdGVzdCAicGNpZS1saW5rIiAiJHtPVVRESVJ9L3BjaWUtbGluay50eHQiIFwKICAgICJudmlkaWEtc21pIC0tcXVlcnktZ3B1PWluZGV4LHBjaS5idXNfaWQscGNpZS5saW5rLmdlbi5jdXJyZW50LHBjaWUubGluay53aWR0aC5jdXJyZW50LHBjaWUubGluay5nZW4ubWF4LHBjaWUubGluay53aWR0aC5tYXggLS1mb3JtYXQ9Y3N2IgoKICAjIE5VTUEgdG9wb2xvZ3kgYW5kIG1lbW9yeSBESU1NIGludmVudG9yeSBmb3IgaWRlbnRpZnlpbmcgbWVtb3J5IGNvbmZpZ3VyYXRpb24KICAjIGFuZCBOVU1BIGFmZmluaXR5IGJldHdlZW4gQ1BVcywgR1BVcywgYW5kIG5ldHdvcmsgaW50ZXJmYWNlcwogIHJ1bl90ZXN0ICJudW1hLXRvcG9sb2d5IiAiJHtPVVRESVJ9L251bWEtdG9wb2xvZ3kudHh0IiAibnVtYWN0bCAtLWhhcmR3YXJlIDI+L2Rldi9udWxsIHx8IGVjaG8gJ251bWFjdGwgbm90IGluc3RhbGxlZCciCiAgcnVuX3Rlc3QgIm1lbW9yeS1kaW1tcyIgIiR7T1VURElSfS9tZW1vcnktZGltbXMudHh0IiAiZG1pZGVjb2RlIC10IG1lbW9yeSAyPi9kZXYvbnVsbCB8IGhlYWQgLTUwMCB8fCBlY2hvICdkbWlkZWNvZGUgbmVlZHMgcm9vdC9hY2Nlc3MgZGVuaWVkJyIKCiAgIyBJUE1JIFN5c3RlbSBFdmVudCBMb2cg4oCUIGxhc3QgMTAwIGhhcmR3YXJlLWxldmVsIGV2ZW50cyBmcm9tIHRoZSBCTUMsCiAgIyB1c2VmdWwgZm9yIGlkZW50aWZ5aW5nIHBvd2VyLCB0aGVybWFsLCBvciBoYXJkd2FyZSBmYXVsdCBldmVudHMKICBydW5fdGVzdCAiaXBtaS1zZWwiICIke09VVERJUn0vaXBtaS1zZWwudHh0IiBcCiAgICAiaXBtaXRvb2wgc2VsIGVsaXN0IDI+L2Rldi9udWxsIHwgdGFpbCAtMTAwIHx8IGVjaG8gJ2lwbWl0b29sIG5vdCBpbnN0YWxsZWQgb3Igbm8gYWNjZXNzJyIKCiAgIyBFQzIgaW5zdGFuY2UgbWV0YWRhdGEg4oCUIGNvbGxlY3RzIGluc3RhbmNlIElELCB0eXBlLCBBWiwgcmVnaW9uLCBhbmQgQVogSUQKICAjIHVzaW5nIElNRFN2MiAodG9rZW4tYmFzZWQpIGZvciBzZWN1cmUgbWV0YWRhdGEgcmV0cmlldmFsCiAgcnVuX3Rlc3QgImVjMi1tZXRhZGF0YSIgIiR7T1VURElSfS9lYzItbWV0YWRhdGEudHh0IiBcCiAgICAiVE9LRU49XCQoY3VybCAtc1NmIC1YIFBVVCAnaHR0cDovLzE2OS4yNTQuMTY5LjI1NC9sYXRlc3QvYXBpL3Rva2VuJyAtSCAnWC1hd3MtZWMyLW1ldGFkYXRhLXRva2VuLXR0bC1zZWNvbmRzOiA2MCcgMj4vZGV2L251bGwpOyBcCiAgICAgZm9yIGsgaW4gaW5zdGFuY2UtaWQgaW5zdGFuY2UtdHlwZSBwbGFjZW1lbnQvYXZhaWxhYmlsaXR5LXpvbmUgcGxhY2VtZW50L3JlZ2lvbiBwbGFjZW1lbnQvYXZhaWxhYmlsaXR5LXpvbmUtaWQ7IGRvIFwKICAgICAgIGVjaG8gXCJcJGs6IFwkKGN1cmwgLXNTZiAtSCBcIlgtYXdzLWVjMi1tZXRhZGF0YS10b2tlbjogXCRUT0tFTlwiIGh0dHA6Ly8xNjkuMjU0LjE2OS4yNTQvbGF0ZXN0L21ldGEtZGF0YS9cJGsgMj4vZGV2L251bGwpXCI7IFwKICAgICBkb25lIgpmaQoKZWNobyAiIiB8IHRlZSAtYSAiJFNVTU1BUlkiCmVjaG8gIj09PSBDb2xsZWN0aW9uIENvbXBsZXRlID09PSIgfCB0ZWUgLWEgIiRTVU1NQVJZIgplY2hvICJGaWxlcyBjb2xsZWN0ZWQ6IiB8IHRlZSAtYSAiJFNVTU1BUlkiCmxzIC1sYSAiJE9VVERJUiIgfCB0ZWUgLWEgIiRTVU1NQVJZIgoKIyA9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PQojIFMzIHVwbG9hZDogdXBsb2FkcyBhbGwgY29sbGVjdGVkIGZpbGVzIHRvIHRoZSBzcGVjaWZpZWQgUzMgYnVja2V0IGFuZCBwcmVmaXguCiMgU3VwcG9ydHMgZGlyZWN0b3J5IHVwbG9hZCAoZGVmYXVsdCkgb3Igc2luZ2xlIHRhci5neiB1cGxvYWQgKC0tdGFyIGZsYWcpLgojIFBhcnNlcyBhd3MgQ0xJIG91dHB1dCBmb3IgcGVyLWZpbGUgInVwbG9hZCBmYWlsZWQ6IiBzdHJpbmdzIHNpbmNlIHRoZSBBV1MgQ0xJCiMgcmV0dXJucyBleGl0IGNvZGUgMCBldmVuIHdoZW4gaW5kaXZpZHVhbCBmaWxlIHVwbG9hZHMgZmFpbC4KIyA9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PQplY2hvICIiIHwgdGVlIC1hICIkU1VNTUFSWSIKZWNobyAiPT09IFVwbG9hZGluZyB0byBTMyA9PT0iIHwgdGVlIC1hICIkU1VNTUFSWSIKCmlmICEgY29tbWFuZCAtdiBhd3MgJj4vZGV2L251bGw7IHRoZW4KICAgIGVjaG8gIkVSUk9SOiBhd3MgQ0xJIG5vdCBmb3VuZC4gRmlsZXMgcmVtYWluIGluICR7T1VURElSfSIgfCB0ZWUgLWEgIiRTVU1NQVJZIgogICAgZXhpdCAxCmZpCgpVUExPQURfTE9HPSIvdG1wL2dwdS1kaWFnLXVwbG9hZC0kJC5sb2ciCgppZiBbICIkVVBMT0FEX1RBUiIgLWVxIDEgXTsgdGhlbgogICAgVEFSX0ZJTEU9Ii90bXAvZ3B1LWRpYWctJHtIT1NUTkFNRX0tJHtUSU1FU1RBTVB9LnRhci5neiIKICAgIHRhciAtY3pmICIkVEFSX0ZJTEUiIC1DICIkKGRpcm5hbWUgIiRPVVRESVIiKSIgIiQoYmFzZW5hbWUgIiRPVVRESVIiKSIgMj4mMSB8IHRlZSAtYSAiJFNVTU1BUlkiCiAgICBUQVJfUkM9IiR7UElQRVNUQVRVU1swXX0iCiAgICBpZiBbICIkVEFSX1JDIiAtbmUgMCBdOyB0aGVuCiAgICAgICAgZWNobyAidGFyIEZBSUxFRCAocmM9JFRBUl9SQykiIHwgdGVlIC1hICIkU1VNTUFSWSIKICAgICAgICBleGl0IDEKICAgIGZpCiAgICBhd3MgczMgY3AgIiRUQVJfRklMRSIgInMzOi8vJHtTM19CVUNLRVR9LyR7UzNfUFJFRklYfS8kKGJhc2VuYW1lICIkVEFSX0ZJTEUiKSIgXAogICAgICAgIC0tcmVnaW9uICIkQVdTX1JFR0lPTiIgMj4mMSB8IHRlZSAiJFVQTE9BRF9MT0ciIHwgdGVlIC1hICIkU1VNTUFSWSIKICAgIFVQTE9BRF9SQz0iJHtQSVBFU1RBVFVTWzBdfSIKICAgIHJtIC1mICIkVEFSX0ZJTEUiCmVsc2UKICAgIGF3cyBzMyBjcCAiJE9VVERJUiIgInMzOi8vJHtTM19CVUNLRVR9LyR7UzNfUFJFRklYfS8iIFwKICAgICAgICAtLXJlY3Vyc2l2ZSBcCiAgICAgICAgLS1yZWdpb24gIiRBV1NfUkVHSU9OIiBcCiAgICAgICAgMj4mMSB8IHRlZSAiJFVQTE9BRF9MT0ciIHwgdGVlIC1hICIkU1VNTUFSWSIKICAgIFVQTE9BRF9SQz0iJHtQSVBFU1RBVFVTWzBdfSIKZmkKCiMgRGV0ZWN0IHBlci1maWxlIHVwbG9hZCBmYWlsdXJlcyBieSBzY2FubmluZyBhd3Mgb3V0cHV0IGZvciAidXBsb2FkIGZhaWxlZDoiCiMgc3RyaW5ncy4gQ2FycmlhZ2UgcmV0dXJucyBpbiB0aGUgYXdzIHByb2dyZXNzIG91dHB1dCBhcmUgY29udmVydGVkIHRvCiMgbmV3bGluZXMgYmVmb3JlIGdyZXBwaW5nIHRvIGVuc3VyZSBmYWlsdXJlIGxpbmVzIGFyZSBtYXRjaGVkIGNvcnJlY3RseS4KRkFJTEVEX0NPVU5UPTAKaWYgWyAtZiAiJFVQTE9BRF9MT0ciIF07IHRoZW4KICAgIEZBSUxFRF9DT1VOVD0kKHRyICdccicgJ1xuJyA8ICIkVVBMT0FEX0xPRyIgfCBncmVwIC1jICJedXBsb2FkIGZhaWxlZDoiIDI+L2Rldi9udWxsIHx8IGVjaG8gMCkKICAgIEZBSUxFRF9DT1VOVD0kKGVjaG8gIiRGQUlMRURfQ09VTlQiIHwgdHIgLWQgJ1s6c3BhY2U6XScpCiAgICBbIC16ICIkRkFJTEVEX0NPVU5UIiBdICYmIEZBSUxFRF9DT1VOVD0wCmZpCgppZiBbICIkVVBMT0FEX1JDIiAtZXEgMCBdICYmIFsgIiRGQUlMRURfQ09VTlQiIC1lcSAwIF07IHRoZW4KICAgIGVjaG8gIlVwbG9hZCBTVUNDRVNTOiBzMzovLyR7UzNfQlVDS0VUfS8ke1MzX1BSRUZJWH0vIiB8IHRlZSAtYSAiJFNVTU1BUlkiCiAgICBybSAtZiAiJFVQTE9BRF9MT0ciCmVsc2UKICAgIGVjaG8gIlVwbG9hZCBGQUlMRUQ6IGF3c19yYz0kVVBMT0FEX1JDLCBmaWxlc193aXRoX3VwbG9hZF9mYWlsZWQ9JEZBSUxFRF9DT1VOVCIgfCB0ZWUgLWEgIiRTVU1NQVJZIgogICAgaWYgWyAiJEZBSUxFRF9DT1VOVCIgLWd0IDAgXTsgdGhlbgogICAgICAgIGVjaG8gIkZpcnN0IDUgZmFpbGVkIHVwbG9hZHM6IiB8IHRlZSAtYSAiJFNVTU1BUlkiCiAgICAgICAgdHIgJ1xyJyAnXG4nIDwgIiRVUExPQURfTE9HIiB8IGdyZXAgIl51cGxvYWQgZmFpbGVkOiIgfCBoZWFkIC01IHwgdGVlIC1hICIkU1VNTUFSWSIKICAgIGZpCiAgICBybSAtZiAiJFVQTE9BRF9MT0ciCiAgICBleGl0IDEKZmkKCmVjaG8gIiIKZWNobyAiRG9uZS4gUmVzdWx0cyBhdDogczM6Ly8ke1MzX0JVQ0tFVH0vJHtTM19QUkVGSVh9LyIKZWNobyAiTG9jYWwgY29weTogJHtPVVRESVJ9Ig==' | base64 -d > /tmp/gpu-diag-collect.sh",
+                  "chmod +x /tmp/gpu-diag-collect.sh",
+                  "PFX='{{ s3Prefix }}'",
+                  "if [ -z \"$PFX\" ]; then PFX=triage/$(hostname)/$(date -u +%Y%m%dT%H%M%SZ); fi",
+                  "sudo /tmp/gpu-diag-collect.sh -b '{{ triageBucket }}' -p \"$PFX\" {{ extended }} -r '{{ region }}'",
+                  "rm -f /tmp/gpu-diag-collect.sh"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    "EvidenceSizeAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "GPU evidence bucket larger than expected (possible runaway uploads).",
+        "Namespace": "AWS/S3",
+        "MetricName": "BucketSizeBytes",
+        "Dimensions": [
+          {
+            "Name": "BucketName",
+            "Value": {
+              "Ref": "EvidenceBucket"
+            }
+          },
+          {
+            "Name": "StorageType",
+            "Value": "StandardStorage"
+          }
+        ],
+        "Statistic": "Maximum",
+        "Period": 86400,
+        "EvaluationPeriods": 1,
+        "Threshold": {
+          "Ref": "MaxBucketSizeBytes"
+        },
+        "ComparisonOperator": "GreaterThanThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": {
+          "Fn::If": [
+            "HasAlarmTopic",
+            [
+              {
+                "Ref": "AlarmSnsTopicArn"
+              }
+            ],
+            {
+              "Ref": "AWS::NoValue"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "EvidenceBucketName": {
+      "Value": {
+        "Ref": "EvidenceBucket"
+      }
+    },
+    "LogBucketName": {
+      "Value": {
+        "Ref": "LogBucket"
+      }
+    },
+    "KmsKeyArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "EvidenceKey",
+          "Arn"
+        ]
+      }
+    },
+    "SsmDocumentName": {
+      "Value": {
+        "Ref": "GpuDiagDocument"
+      }
+    },
+    "NodePolicyArn": {
+      "Value": {
+        "Ref": "CollectorNodePolicy"
+      }
+    },
+    "OperatorReadPolicyArn": {
+      "Value": {
+        "Ref": "OperatorReadPolicy"
+      }
+    },
+    "OperatorRunPolicyArn": {
+      "Value": {
+        "Ref": "OperatorRunPolicy"
+      }
+    },
+    "TagNodeCommand": {
+      "Description": "Tag a GPU node so OperatorRunPolicy may target it.",
+      "Value": {
+        "Fn::Sub": "aws ec2 create-tags --resources <INSTANCE_ID> --tags Key=gpu-diag,Value=enabled --region ${AWS::Region}"
+      }
+    },
+    "CollectCommand": {
+      "Value": {
+        "Fn::Sub": "aws ssm send-command --document-name GpuDiagCollect-${AWS::StackName} --instance-ids <INSTANCE_ID> --region ${AWS::Region}"
+      }
+    },
+    "FetchCommand": {
+      "Value": {
+        "Fn::Sub": "aws s3 sync s3://gpu-diag-evidence-${AWS::AccountId}-${AWS::Region}/triage ./evidence"
+      }
+    }
+  }
+}
