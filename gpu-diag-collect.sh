@@ -1,4 +1,5 @@
 #!/bin/bash
+# Patched: fixed nvidia-bug-report success-detection glob to match nvidia-bug-report*.log.gz.
 
 set -euo pipefail
 
@@ -109,9 +110,9 @@ if [[ -x /usr/bin/nvidia-bug-report.sh ]]; then
     else
         rc_nbr=$?
     fi
-    if ls "$OUTDIR"/nvidia-bug-report-*.log.gz &>/dev/null; then
+    if ls "$OUTDIR"/nvidia-bug-report*.log.gz &>/dev/null; then
         echo "[nvidia-bug-report] SUCCESS — compressed log generated" | tee -a "$SUMMARY"
-    elif ls "$OUTDIR"/nvidia-bug-report-*.log &>/dev/null; then
+    elif ls "$OUTDIR"/nvidia-bug-report*.log &>/dev/null; then
         echo "[nvidia-bug-report] SUCCESS — log generated (uncompressed)" | tee -a "$SUMMARY"
     elif [ "$rc_nbr" -eq 124 ] || [ "$rc_nbr" -eq 137 ]; then
         echo "[nvidia-bug-report] TIMED OUT after 300s (rc=$rc_nbr) — node likely wedged" | tee -a "$SUMMARY"

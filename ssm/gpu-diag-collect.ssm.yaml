@@ -1,0 +1,43 @@
+schemaVersion: '2.2'
+description: >-
+  Run the pinned GPU diagnostics collector on an EC2 GPU instance and upload the
+  bundle to S3. Orchestrator-agnostic (standalone EC2, ParallelCluster, HyperPod,
+  EKS): it pulls the pinned script from S3 and runs it at the OS/driver layer.
+parameters:
+  scriptS3Uri:
+    type: String
+    description: S3 URI of the pinned gpu-diag-collect.sh (e.g. s3://my-artifacts/gpu-diag/gpu-diag-collect.sh)
+    allowedPattern: '^s3://.+'
+  triageBucket:
+    type: String
+    description: S3 bucket the diagnostics are uploaded to (the triage bucket).
+  s3Prefix:
+    type: String
+    description: 'Prefix under the triage bucket. Leave empty to auto-generate triage/<hostname>/<timestamp>.'
+    default: ''
+  extended:
+    type: String
+    description: Pass --extended for the full collection, or empty for the standard set.
+    allowedValues:
+      - ''
+      - '--extended'
+    default: '--extended'
+  region:
+    type: String
+    description: AWS region of the triage bucket and the instance.
+mainSteps:
+  - action: aws:runShellScript
+    name: collectGpuDiagnostics
+    inputs:
+      timeoutSeconds: '1200'
+      runCommand:
+        - 'set -euo pipefail'
+        - 'TMP=$(mktemp -d)'
+        - 'echo "Fetching pinned collector from {{ scriptS3Uri }}"'
+        - 'aws s3 cp "{{ scriptS3Uri }}" "$TMP/gpu-diag-collect.sh" --region "{{ region }}"'
+        - 'chmod +x "$TMP/gpu-diag-collect.sh"'
+        - 'PFX="{{ s3Prefix }}"'
+        - 'if [ -z "$PFX" ]; then PFX="triage/$(hostname)/$(date -u +%Y%m%dT%H%M%SZ)"; fi'
+        - 'echo "Running collector -> s3://{{ triageBucket }}/$PFX"'
+        - 'sudo "$TMP/gpu-diag-collect.sh" -b "{{ triageBucket }}" -p "$PFX" {{ extended }} -r "{{ region }}"'
+        - 'rm -rf "$TMP"'

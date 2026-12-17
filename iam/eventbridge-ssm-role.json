@@ -1,0 +1,27 @@
+{
+  "Comment": "Role EventBridge assumes to call ssm:SendCommand. Create the role with trust-policy, attach permission-policy. Replace ACCOUNT_ID, REGION, DOC_NAME.",
+  "trust-policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Principal": { "Service": "events.amazonaws.com" },
+        "Action": "sts:AssumeRole"
+      }
+    ]
+  },
+  "permission-policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "SendCommandWithPinnedDoc",
+        "Effect": "Allow",
+        "Action": "ssm:SendCommand",
+        "Resource": [
+          "arn:aws:ssm:REGION:ACCOUNT_ID:document/DOC_NAME",
+          "arn:aws:ec2:REGION:ACCOUNT_ID:instance/*"
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "Version": "2012-10-17",
+  "Comment": "Bucket policy for the triage bucket. Statement 1 enforces TLS. Statement 2 (optional) lets the node role upload WITHOUT editing the node's identity policy (same-account resource grant). Replace TRIAGE_BUCKET, ACCOUNT_ID, NODE_ROLE_NAME.",
+  "Statement": [
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": [
+        "arn:aws:s3:::TRIAGE_BUCKET",
+        "arn:aws:s3:::TRIAGE_BUCKET/*"
+      ],
+      "Condition": { "Bool": { "aws:SecureTransport": "false" } }
+    },
+    {
+      "Sid": "AllowNodeRolePut",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::ACCOUNT_ID:role/NODE_ROLE_NAME" },
+      "Action": ["s3:PutObject", "s3:ListBucket", "s3:GetBucketLocation"],
+      "Resource": [
+        "arn:aws:s3:::TRIAGE_BUCKET",
+        "arn:aws:s3:::TRIAGE_BUCKET/triage/*"
+      ]
+    }
+  ]
+}
